@@ -1,0 +1,23 @@
+# Python virtual environment
+venv/
+.venv/
+
+# Python cache
+__pycache__/
+*.pyc
+
+# IDE settings
+.vscode/
+
+# Temporary files
+*.tmp
+*.log
+
+# Generated output videos
+output/*.mp4
+
+# Uploaded or sample video files
+videos/*.mp4
+
+# Environment variables
+.env
