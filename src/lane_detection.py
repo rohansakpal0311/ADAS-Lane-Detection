@@ -2,6 +2,7 @@
 import cv2
 import numpy as np
 import os
+import time
 
 
 # ==========================================
@@ -10,8 +11,44 @@ import os
 
 WARNING_THRESHOLD = 60
 
+# Relative lane departure threshold
+LANE_DEPARTURE_PERCENT = 10
+
 INPUT_VIDEO = "videos/road_video.mp4"
 OUTPUT_VIDEO = "output/processed_lane_video.mp4"
+
+ROI_TOP_RATIO = 0.60
+POLY_DEGREE = 2
+
+# Separate smoothing for each lane
+LEFT_SMOOTHING_ALPHA = 0.10
+RIGHT_SMOOTHING_ALPHA = 0.30
+
+MAX_MISSING_FRAMES = 8
+
+previous_left_fit = None
+previous_right_fit = None
+
+left_missing_frames = 0
+right_missing_frames = 0
+
+
+# ==========================================
+# RESET TRACKING
+# ==========================================
+
+def reset_lane_tracking():
+
+    global previous_left_fit
+    global previous_right_fit
+    global left_missing_frames
+    global right_missing_frames
+
+    previous_left_fit = None
+    previous_right_fit = None
+
+    left_missing_frames = 0
+    right_missing_frames = 0
 
 
 # ==========================================
@@ -25,9 +62,9 @@ def region_of_interest(edges):
     mask = np.zeros_like(edges)
 
     polygon = np.array([[
-        (int(width * 0.1), height),
-        (int(width * 0.9), height),
-        (int(width * 0.5), int(height * 0.6))
+        (int(width * 0.05), height),
+        (int(width * 0.95), height),
+        (int(width * 0.50), int(height * ROI_TOP_RATIO))
     ]], dtype=np.int32)
 
     cv2.fillPoly(mask, polygon, 255)
@@ -36,92 +73,222 @@ def region_of_interest(edges):
 
 
 # ==========================================
-# LANE LINE DETECTION
+# DETECT LANE POINTS
 # ==========================================
 
-def detect_lane_lines(roi):
+def detect_lane_points(roi):
 
-    return cv2.HoughLinesP(
+    height, width = roi.shape
+
+    lines = cv2.HoughLinesP(
         roi,
         rho=1,
         theta=np.pi / 180,
-        threshold=30,
-        minLineLength=30,
-        maxLineGap=100
+        threshold=25,
+        minLineLength=25,
+        maxLineGap=120
     )
 
-
-# ==========================================
-# AVERAGE LANE LINES
-# ==========================================
-
-def average_lane_lines(frame, lines):
-
-    left_lines = []
-    right_lines = []
-
-    height, width, _ = frame.shape
+    left_points = []
+    right_points = []
 
     if lines is None:
-        return None
+        return left_points, right_points
 
     for line in lines:
 
-        x1, y1, x2, y2 = np.asarray(line).reshape(-1)[:4]
+        x1, y1, x2, y2 = line.reshape(-1)
 
         if x1 == x2:
             continue
 
         slope = (y2 - y1) / (x2 - x1)
 
-        intercept = y1 - slope * x1
-
-        if abs(slope) < 0.5:
+        if abs(slope) < 0.35:
             continue
 
-        length = np.sqrt(
-            (x2 - x1) ** 2 + (y2 - y1) ** 2
+        # Left lane candidates
+        if slope < 0 and x1 < width * 0.65:
+
+            left_points.extend([
+                (x1, y1),
+                (x2, y2)
+            ])
+
+        # Right lane candidates
+        elif slope > 0 and x1 > width * 0.35:
+
+            right_points.extend([
+                (x1, y1),
+                (x2, y2)
+            ])
+
+    return left_points, right_points
+
+
+# ==========================================
+# POLYNOMIAL LANE FITTING
+# ==========================================
+
+
+def fit_lane_polynomial(points, height, width):
+
+    if len(points) < 4:
+        return None
+
+    points = np.array(points, dtype=np.float64)
+
+    x = points[:, 0]
+    y = points[:, 1]
+
+    try:
+
+        coefficients = np.polyfit(
+            y,
+            x,
+            POLY_DEGREE
         )
 
-        if slope < 0:
-            left_lines.append((slope, intercept, length))
+        y_values = np.linspace(
+            int(height * ROI_TOP_RATIO),
+            height - 1,
+            30
+        )
 
-        else:
-            right_lines.append((slope, intercept, length))
+        x_values = np.polyval(
+            coefficients,
+            y_values
+        )
+
+        if not np.all(np.isfinite(x_values)):
+            return None
+
+        # Reject estimates far outside the actual frame
+        if (
+            np.any(x_values < -0.2 * width)
+            or np.any(x_values > 1.2 * width)
+        ):
+            return None
+
+        return coefficients
+
+    except (ValueError, np.linalg.LinAlgError):
+
+        return None
+
+
+# ==========================================
+# TEMPORAL SMOOTHING
+# ==========================================
+
+def smooth_lane(current_fit, previous_fit, alpha):
+
+    if current_fit is None:
+        return previous_fit
+
+    if previous_fit is None:
+        return current_fit.copy()
+
+    return (
+        alpha * current_fit
+        + (1 - alpha) * previous_fit
+    )
+
+
+# ==========================================
+# UPDATE LANE TRACKING
+# ==========================================
+
+def update_lane_tracking(left_fit, right_fit):
+
+    global previous_left_fit
+    global previous_right_fit
+
+    global left_missing_frames
+    global right_missing_frames
+
+    # LEFT LANE - stronger smoothing
+    if left_fit is not None:
+
+        previous_left_fit = smooth_lane(
+            left_fit,
+            previous_left_fit,
+            LEFT_SMOOTHING_ALPHA
+        )
+
+        left_missing_frames = 0
+
+    else:
+
+        left_missing_frames += 1
+
+        if left_missing_frames > MAX_MISSING_FRAMES:
+            previous_left_fit = None
+
+    # RIGHT LANE - normal smoothing
+    if right_fit is not None:
+
+        previous_right_fit = smooth_lane(
+            right_fit,
+            previous_right_fit,
+            RIGHT_SMOOTHING_ALPHA
+        )
+
+        right_missing_frames = 0
+
+    else:
+
+        right_missing_frames += 1
+
+        if right_missing_frames > MAX_MISSING_FRAMES:
+            previous_right_fit = None
+
+    return previous_left_fit, previous_right_fit
+
+
+# ==========================================
+# ESTIMATE LANE BOUNDARIES
+# ==========================================
+
+def estimate_lane_lines(frame, left_fit, right_fit):
+
+    height, width, _ = frame.shape
 
     lane_lines = []
 
-    for group in [left_lines, right_lines]:
+    for fit in [left_fit, right_fit]:
 
-        if not group:
+        if fit is None:
+
             lane_lines.append(None)
             continue
 
-        weights = np.array([item[2] for item in group])
+        y_bottom = height - 1
+        y_top = int(height * ROI_TOP_RATIO)
 
-        slope = np.average(
-            [item[0] for item in group],
-            weights=weights
+        x_bottom = int(
+            np.polyval(fit, y_bottom)
         )
 
-        intercept = np.average(
-            [item[1] for item in group],
-            weights=weights
+        x_top = int(
+            np.polyval(fit, y_top)
         )
 
-        y1 = height - 1
-        y2 = int(height * 0.6)
+        x_bottom = int(np.clip(x_bottom, 0, width - 1))
+        x_top = int(np.clip(x_top, 0, width - 1))
 
-        x1 = int((y1 - intercept) / slope)
-        x2 = int((y2 - intercept) / slope)
-
-        lane_lines.append((x1, y1, x2, y2))
+        lane_lines.append((
+            x_bottom,
+            y_bottom,
+            x_top,
+            y_top
+        ))
 
     return lane_lines
 
 
 # ==========================================
-# VEHICLE POSITION ESTIMATION
+# VEHICLE POSITION AND LANE OFFSET
 # ==========================================
 
 def calculate_vehicle_position(frame, lane_lines):
@@ -131,33 +298,55 @@ def calculate_vehicle_position(frame, lane_lines):
     vehicle_center = width // 2
 
     if lane_lines is None:
-        return None, vehicle_center
+        return None, vehicle_center, None
 
     left_line, right_line = lane_lines
 
     if left_line is None or right_line is None:
-        return None, vehicle_center
+        return None, vehicle_center, None
 
     left_x = left_line[0]
     right_x = right_line[0]
 
+    lane_width = right_x - left_x
+
+    if lane_width <= 0:
+        return None, vehicle_center, None
+
     lane_center = (left_x + right_x) // 2
 
+    # Positive means vehicle center is right of lane center.
     offset = vehicle_center - lane_center
 
-    return offset, lane_center
+    # Relative offset as percentage of lane width.
+    offset_percentage = (offset / lane_width) * 100
+
+    return offset, lane_center, offset_percentage
 
 
 # ==========================================
 # LANE DEPARTURE WARNING
 # ==========================================
 
-def check_lane_departure(offset):
+def check_lane_departure(offset, offset_percentage=None):
 
     if offset is None:
 
         return "LANE DETECTION UNAVAILABLE"
 
+    # Use relative offset when both lane boundaries are available.
+    if offset_percentage is not None:
+
+        if offset_percentage > LANE_DEPARTURE_PERCENT:
+            return "WARNING: VEHICLE RIGHT OF LANE"
+
+        elif offset_percentage < -LANE_DEPARTURE_PERCENT:
+            return "WARNING: VEHICLE LEFT OF LANE"
+
+        else:
+            return "NORMAL: VEHICLE CENTRED"
+
+    # Fallback for existing unit tests.
     if offset > WARNING_THRESHOLD:
 
         return "WARNING: VEHICLE RIGHT OF LANE"
@@ -172,10 +361,64 @@ def check_lane_departure(offset):
 
 
 # ==========================================
-# DRAW LANE LINES AND WARNING
+# DRAW LANE CURVES
 # ==========================================
 
-def draw_lane_lines(frame, lane_lines, offset, lane_center, warning):
+def draw_lane_curves(output, left_fit, right_fit):
+
+    height, width, _ = output.shape
+
+    y_values = np.linspace(
+        int(height * ROI_TOP_RATIO),
+        height - 1,
+        50
+    )
+
+    for fit in [left_fit, right_fit]:
+
+        if fit is None:
+            continue
+
+        x_values = np.polyval(
+            fit,
+            y_values
+        )
+
+        points = []
+
+        for x, y in zip(x_values, y_values):
+
+            x = int(np.clip(x, 0, width - 1))
+            y = int(y)
+
+            points.append([x, y])
+
+        points = np.array(
+            points,
+            dtype=np.int32
+        )
+
+        cv2.polylines(
+            output,
+            [points],
+            False,
+            (0, 255, 0),
+            5
+        )
+
+
+# ==========================================
+# DRAW INFORMATION
+# ==========================================
+
+def draw_lane_lines(
+    frame,
+    left_fit,
+    right_fit,
+    offset,
+    lane_center,
+    warning
+):
 
     output = frame.copy()
 
@@ -183,33 +426,20 @@ def draw_lane_lines(frame, lane_lines, offset, lane_center, warning):
 
     vehicle_center = width // 2
 
-    if lane_lines is not None:
+    draw_lane_curves(
+        output,
+        left_fit,
+        right_fit
+    )
 
-        for line in lane_lines:
-
-            if line is None:
-                continue
-
-            x1, y1, x2, y2 = line
-
-            cv2.line(
-                output,
-                (x1, y1),
-                (x2, y2),
-                (0, 255, 0),
-                8
-            )
-
-    # Vehicle center line
     cv2.line(
         output,
-        (vehicle_center, height),
-        (vehicle_center, int(height * 0.6)),
+        (vehicle_center, height - 1),
+        (vehicle_center, int(height * ROI_TOP_RATIO)),
         (255, 0, 0),
         2
     )
 
-    # Lane offset
     if offset is not None:
 
         cv2.circle(
@@ -236,14 +466,14 @@ def draw_lane_lines(frame, lane_lines, offset, lane_center, warning):
         2
     )
 
-    # Warning color
-    warning_color = (
-        (0, 0, 255)
-        if warning.startswith("WARNING")
-        else (0, 255, 0)
-        if warning.startswith("NORMAL")
-        else (0, 165, 255)
-    )
+    if warning.startswith("WARNING"):
+        warning_color = (0, 0, 255)
+
+    elif warning.startswith("NORMAL"):
+        warning_color = (0, 255, 0)
+
+    else:
+        warning_color = (0, 165, 255)
 
     cv2.putText(
         output,
@@ -259,71 +489,121 @@ def draw_lane_lines(frame, lane_lines, offset, lane_center, warning):
 
 
 # ==========================================
-# PROCESS EACH VIDEO FRAME
+# PROCESS FRAME
 # ==========================================
+
 
 def process_frame(frame):
 
-    # Grayscale
+    start_time = time.perf_counter()
+
+    height, width = frame.shape[:2]
+
     gray = cv2.cvtColor(
         frame,
         cv2.COLOR_BGR2GRAY
     )
 
-    # Gaussian Blur
     blurred = cv2.GaussianBlur(
         gray,
         (5, 5),
         0
     )
 
-    # Canny Edge Detection
     edges = cv2.Canny(
         blurred,
         50,
         150
     )
 
-    # Region of Interest
     roi = region_of_interest(edges)
 
-    # Detect lane lines
-    lines = detect_lane_lines(roi)
+    left_points, right_points = detect_lane_points(roi)
 
-    # Average lane lines
-    lane_lines = average_lane_lines(
-        frame,
-        lines
+    # Fit lane polynomials using actual frame dimensions
+    left_fit = fit_lane_polynomial(
+        left_points,
+        height,
+        width
     )
 
-    # Calculate vehicle position
-    offset, lane_center = calculate_vehicle_position(
+    right_fit = fit_lane_polynomial(
+        right_points,
+        height,
+        width
+    )
+
+    left_fit, right_fit = update_lane_tracking(
+        left_fit,
+        right_fit
+    )
+
+    lane_lines = estimate_lane_lines(
+        frame,
+        left_fit,
+        right_fit
+    )
+
+    offset, lane_center, offset_percentage = calculate_vehicle_position(
         frame,
         lane_lines
     )
 
-    # Check lane departure
-    warning = check_lane_departure(offset)
+    warning = check_lane_departure(
+        offset,
+        offset_percentage
+    )
 
-    # Draw results
     output = draw_lane_lines(
         frame,
-        lane_lines,
+        left_fit,
+        right_fit,
         offset,
         lane_center,
         warning
+    )
+
+    if offset_percentage is not None:
+
+        cv2.putText(
+            output,
+            f"Relative Offset: {offset_percentage:.1f}%",
+            (30, 180),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.7,
+            (255, 255, 0),
+            2
+        )
+
+    processing_time = time.perf_counter() - start_time
+
+    fps = (
+        1.0 / processing_time
+        if processing_time > 0
+        else 0
+    )
+
+    cv2.putText(
+        output,
+        f"FPS: {fps:.1f}",
+        (30, 135),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.7,
+        (255, 255, 0),
+        2
     )
 
     return output, roi, offset, warning
 
 
 # ==========================================
-# MAIN FUNCTION
+# MAIN
 # ==========================================
 
 def main():
 
-    # Open input video
+    reset_lane_tracking()
+
     video = cv2.VideoCapture(INPUT_VIDEO)
 
     if not video.isOpened():
@@ -331,10 +611,8 @@ def main():
         print("Error: Cannot open input video.")
         return
 
-    # Create output folder if it does not exist
     os.makedirs("output", exist_ok=True)
 
-    # Video properties
     fps = video.get(cv2.CAP_PROP_FPS)
 
     width = int(
@@ -347,11 +625,10 @@ def main():
 
     if fps <= 0 or width <= 0 or height <= 0:
 
-        print("Error: Invalid input video properties.")
+        print("Error: Invalid video properties.")
         video.release()
         return
 
-    # Video writer
     fourcc = cv2.VideoWriter_fourcc(*"mp4v")
 
     out = cv2.VideoWriter(
@@ -370,9 +647,8 @@ def main():
     print("----------------------------------")
     print("ADAS LANE DETECTION SYSTEM")
     print("----------------------------------")
-    print("Lane Departure Warning Started")
+    print("Polynomial Lane Detection Started")
     print("Press Q to exit.")
-    print("Processing video...")
 
     try:
 
@@ -385,15 +661,12 @@ def main():
                 print("Video processing completed.")
                 break
 
-            # Process frame
             output, roi, offset, warning = process_frame(frame)
 
-            # Save processed frame
             out.write(output)
 
-            # Display processed video
             cv2.imshow(
-                "ADAS Lane Departure Warning",
+                "ADAS Lane Detection",
                 output
             )
 
@@ -402,15 +675,11 @@ def main():
                 roi
             )
 
-            # Exit using Q
             if cv2.waitKey(1) & 0xFF == ord('q'):
-
-                print("Processing stopped by user.")
                 break
 
     finally:
 
-        # Release resources
         video.release()
         out.release()
         cv2.destroyAllWindows()
@@ -420,10 +689,6 @@ def main():
     print(OUTPUT_VIDEO)
     print("----------------------------------")
 
-
-# ==========================================
-# PROGRAM ENTRY POINT
-# ==========================================
 
 if __name__ == "__main__":
 

@@ -3,6 +3,8 @@ import streamlit as st
 import cv2
 import os
 import tempfile
+import time
+import pandas as pd
 
 from src.lane_detection import process_frame
 
@@ -69,10 +71,10 @@ if uploaded_file is not None:
             st.error("Unable to open uploaded video.")
             st.stop()
 
-        fps = cap.get(cv2.CAP_PROP_FPS)
+        video_fps = cap.get(cv2.CAP_PROP_FPS)
 
-        if fps <= 0:
-            fps = 25.0
+        if video_fps <= 0:
+            video_fps = 25.0
 
         total_frames = int(
             cap.get(cv2.CAP_PROP_FRAME_COUNT)
@@ -90,7 +92,10 @@ if uploaded_file is not None:
             st.error("Invalid video dimensions.")
             st.stop()
 
-        # Create temporary output video
+        # =====================================
+        # CREATE OUTPUT VIDEO
+        # =====================================
+
         output_temp = tempfile.NamedTemporaryFile(
             delete=False,
             suffix=".mp4"
@@ -104,7 +109,7 @@ if uploaded_file is not None:
         writer = cv2.VideoWriter(
             output_path,
             fourcc,
-            fps,
+            video_fps,
             (width, height)
         )
 
@@ -113,7 +118,10 @@ if uploaded_file is not None:
             st.error("Unable to create processed video.")
             st.stop()
 
-        # Dashboard layout
+        # =====================================
+        # DASHBOARD LAYOUT
+        # =====================================
+
         st.subheader("ADAS Processing")
 
         original_col, processed_col = st.columns(2)
@@ -132,9 +140,42 @@ if uploaded_file is not None:
         warning_display = st.empty()
         offset_display = st.empty()
 
+        # =====================================
+        # PERFORMANCE DASHBOARD
+        # =====================================
+
+        st.divider()
+
+        st.subheader("ADAS Performance Evaluation")
+
+        metric_col1, metric_col2, metric_col3, metric_col4 = (
+            st.columns(4)
+        )
+
+        detection_rate_display = metric_col1.empty()
+        missing_frames_display = metric_col2.empty()
+        processing_time_display = metric_col3.empty()
+        processing_fps_display = metric_col4.empty()
+
+        # =====================================
+        # PERFORMANCE COUNTERS
+        # =====================================
+
         frame_count = 0
 
-        # Process video
+        valid_lane_frames = 0
+        missing_lane_frames = 0
+
+        total_processing_time = 0.0
+
+        performance_records = []
+
+        video_processing_start = time.perf_counter()
+
+        # =====================================
+        # PROCESS VIDEO
+        # =====================================
+
         try:
 
             while True:
@@ -144,12 +185,79 @@ if uploaded_file is not None:
                 if not success:
                     break
 
+                frame_start_time = time.perf_counter()
+
                 output, roi, offset, warning = process_frame(frame)
+
+                frame_processing_time = (
+                    time.perf_counter() - frame_start_time
+                )
+
+                total_processing_time += frame_processing_time
 
                 # Save processed frame
                 writer.write(output)
 
-                # Convert BGR to RGB
+                frame_count += 1
+
+                # =====================================
+                # LANE DETECTION COUNTERS
+                # =====================================
+
+                if offset is not None:
+                    valid_lane_frames += 1
+                    detection_status = "Available"
+                else:
+                    missing_lane_frames += 1
+                    detection_status = "Unavailable"
+
+                # =====================================
+                # CALCULATE PERFORMANCE
+                # =====================================
+
+                detection_rate = (
+                    valid_lane_frames / frame_count
+                ) * 100
+
+                average_processing_time = (
+                    total_processing_time / frame_count
+                ) * 1000
+
+                processing_fps = (
+                    frame_count / total_processing_time
+                    if total_processing_time > 0
+                    else 0
+                )
+
+                individual_fps = (
+                    1 / frame_processing_time
+                    if frame_processing_time > 0
+                    else 0
+                )
+
+                # =====================================
+                # SAVE FRAME-BY-FRAME RESULTS
+                # =====================================
+
+                performance_records.append({
+                    "Frame": frame_count,
+                    "Lane_Offset_Pixels": (
+                        offset if offset is not None else "Unavailable"
+                    ),
+                    "Detection_Status": detection_status,
+                    "Warning": warning,
+                    "Processing_Time_ms": round(
+                        frame_processing_time * 1000, 2
+                    ),
+                    "Processing_FPS": round(
+                        individual_fps, 2
+                    )
+                })
+
+                # =====================================
+                # CONVERT BGR TO RGB
+                # =====================================
+
                 original_rgb = cv2.cvtColor(
                     frame,
                     cv2.COLOR_BGR2RGB
@@ -160,7 +268,10 @@ if uploaded_file is not None:
                     cv2.COLOR_BGR2RGB
                 )
 
-                # Display videos
+                # =====================================
+                # DISPLAY VIDEOS
+                # =====================================
+
                 original_display.image(
                     original_rgb,
                     channels="RGB",
@@ -173,7 +284,10 @@ if uploaded_file is not None:
                     use_container_width=True
                 )
 
-                # Warning display
+                # =====================================
+                # WARNING DISPLAY
+                # =====================================
+
                 if warning.startswith("WARNING"):
                     warning_display.error(warning)
 
@@ -183,34 +297,78 @@ if uploaded_file is not None:
                 else:
                     warning_display.warning(warning)
 
-                # Offset display
+                # =====================================
+                # OFFSET DISPLAY
+                # =====================================
+
                 if offset is not None:
+
                     offset_display.metric(
                         "Lane Offset",
                         f"{offset} pixels"
                     )
+
                 else:
+
                     offset_display.metric(
                         "Lane Offset",
                         "Unavailable"
                     )
 
-                frame_count += 1
+                # =====================================
+                # UPDATE PERFORMANCE METRICS
+                # =====================================
+
+                detection_rate_display.metric(
+                    "Valid Lane Estimate Rate",
+                    f"{detection_rate:.2f}%"
+                )
+
+                missing_frames_display.metric(
+                    "Missing Lane Estimates",
+                    missing_lane_frames
+                )
+
+                processing_time_display.metric(
+                    "Average Processing Time",
+                    f"{average_processing_time:.2f} ms"
+                )
+
+                processing_fps_display.metric(
+                    "Processing FPS",
+                    f"{processing_fps:.2f}"
+                )
+
+                # =====================================
+                # UPDATE PROGRESS
+                # =====================================
 
                 if total_frames > 0:
+
                     progress.progress(
                         min(frame_count / total_frames, 1.0)
                     )
 
                 status_text.write(
-                    f"Processing frame {frame_count} of {total_frames}"
+                    f"Processing frame {frame_count} "
+                    f"of {total_frames}"
                 )
 
         finally:
+
             cap.release()
             writer.release()
 
+        # =====================================
+        # PROCESSING COMPLETED
+        # =====================================
+
+        video_processing_time = (
+            time.perf_counter() - video_processing_start
+        )
+
         if frame_count == 0:
+
             st.error("No frames were processed.")
 
         else:
@@ -225,7 +383,97 @@ if uploaded_file is not None:
                 "Processed video is ready for download."
             )
 
-            # Download processed video
+            # =====================================
+            # FINAL PERFORMANCE REPORT
+            # =====================================
+
+            st.divider()
+
+            st.subheader("Final Performance Report")
+
+            final_detection_rate = (
+                valid_lane_frames / frame_count
+            ) * 100
+
+            final_average_time = (
+                total_processing_time / frame_count
+            ) * 1000
+
+            final_processing_fps = (
+                frame_count / total_processing_time
+                if total_processing_time > 0
+                else 0
+            )
+
+            final_col1, final_col2, final_col3 = st.columns(3)
+
+            final_col1.metric(
+                "Total Frames Processed",
+                frame_count
+            )
+
+            final_col2.metric(
+                "Valid Lane Estimate Rate",
+                f"{final_detection_rate:.2f}%"
+            )
+
+            final_col3.metric(
+                "Missing Lane Estimates",
+                missing_lane_frames
+            )
+
+            final_col4, final_col5, final_col6 = st.columns(3)
+
+            final_col4.metric(
+                "Average Processing Time",
+                f"{final_average_time:.2f} ms"
+            )
+
+            final_col5.metric(
+                "Processing FPS",
+                f"{final_processing_fps:.2f}"
+            )
+
+            final_col6.metric(
+                "Total Video Processing Time",
+                f"{video_processing_time:.2f} seconds"
+            )
+
+            # =====================================
+            # CSV PERFORMANCE REPORT
+            # =====================================
+
+            st.divider()
+
+            st.subheader("Download Performance Report")
+
+            performance_df = pd.DataFrame(
+                performance_records
+            )
+
+            csv_data = performance_df.to_csv(
+                index=False
+            ).encode("utf-8")
+
+            st.download_button(
+                label="⬇️ Download CSV Performance Report",
+                data=csv_data,
+                file_name="adas_performance_report.csv",
+                mime="text/csv"
+            )
+
+            # Show frame-by-frame results
+            with st.expander("View Frame-by-Frame Results"):
+
+                st.dataframe(
+                    performance_df,
+                    use_container_width=True
+                )
+
+            # =====================================
+            # DOWNLOAD PROCESSED VIDEO
+            # =====================================
+
             with open(output_path, "rb") as processed_file:
 
                 st.download_button(
@@ -241,8 +489,8 @@ if uploaded_file is not None:
         if input_path and os.path.exists(input_path):
             os.remove(input_path)
 
-        # Keep output_path available for the download button.
-        # It is a temporary file and can be removed later.
+        # Keep output_path available for download.
+        # It remains a temporary file.
 
 
 else:
