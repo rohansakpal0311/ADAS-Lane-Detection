@@ -3,6 +3,7 @@ import cv2
 import numpy as np
 import os
 import time
+import csv
 
 
 # ==========================================
@@ -37,6 +38,15 @@ previous_right_fit = None
 left_missing_frames = 0
 right_missing_frames = 0
 
+# ==========================================
+# LANE DETECTION RELIABILITY
+# ==========================================
+
+consecutive_detection_failures = 0
+previous_reliability_status = None
+
+RELIABILITY_MEDIUM_LIMIT = 3
+RELIABILITY_LOG_FILE = "output/lane_reliability_log.csv"
 
 # ==========================================
 # RESET TRACKING
@@ -48,12 +58,17 @@ def reset_lane_tracking():
     global previous_right_fit
     global left_missing_frames
     global right_missing_frames
+    global consecutive_detection_failures
+    global previous_reliability_status
 
     previous_left_fit = None
     previous_right_fit = None
 
     left_missing_frames = 0
     right_missing_frames = 0
+
+    consecutive_detection_failures = 0
+    previous_reliability_status = None
 
 
 # ==========================================
@@ -560,6 +575,51 @@ def draw_lane_lines(
 
     return output
 
+def monitor_lane_reliability(left_fit, right_fit):
+
+    global consecutive_detection_failures
+    global previous_reliability_status
+
+    # Both lane boundaries detected in the current frame
+    if left_fit is not None and right_fit is not None:
+        consecutive_detection_failures = 0
+        reliability_status = "HIGH"
+
+    else:
+        consecutive_detection_failures += 1
+
+        if consecutive_detection_failures <= RELIABILITY_MEDIUM_LIMIT:
+            reliability_status = "MEDIUM"
+        else:
+            reliability_status = "LOW"
+
+    # Log only when reliability status changes
+    if reliability_status != previous_reliability_status:
+
+        os.makedirs("output", exist_ok=True)
+
+        file_exists = os.path.exists(RELIABILITY_LOG_FILE)
+
+        with open(RELIABILITY_LOG_FILE, "a", newline="") as file:
+
+            writer = csv.writer(file)
+
+            if not file_exists:
+                writer.writerow([
+                    "Timestamp",
+                    "Reliability_Status",
+                    "Consecutive_Failures"
+                ])
+
+            writer.writerow([
+                time.strftime("%Y-%m-%d %H:%M:%S"),
+                reliability_status,
+                consecutive_detection_failures
+            ])
+
+        previous_reliability_status = reliability_status
+
+    return reliability_status, consecutive_detection_failures
 
 # ==========================================
 # PROCESS FRAME
@@ -606,6 +666,12 @@ def process_frame(frame):
         width
     )
 
+    # Monitor reliability using current frame detections
+    reliability_status, failure_count = monitor_lane_reliability(
+    left_fit,
+    right_fit
+)
+
     left_fit, right_fit = update_lane_tracking(
         left_fit,
         right_fit
@@ -643,6 +709,29 @@ def process_frame(frame):
         offset,
         lane_center,
         warning
+    )
+
+    # Display lane detection reliability
+    cv2.putText(
+    output,
+    f"Reliability: {reliability_status}",
+    (30, 305),
+    cv2.FONT_HERSHEY_SIMPLEX,
+    0.7,
+    (0, 255, 0) if reliability_status == "HIGH"
+    else (0, 255, 255) if reliability_status == "MEDIUM"
+    else (0, 0, 255),
+    2
+    )
+
+    cv2.putText(
+    output,
+    f"Detection failures: {failure_count}",
+    (30, 345),
+    cv2.FONT_HERSHEY_SIMPLEX,
+    0.7,
+    (255, 255, 255),
+    2
     )
 
     # Display curvature information on the processed frame.
