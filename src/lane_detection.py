@@ -196,6 +196,113 @@ def fit_lane_polynomial(points, height, width):
 
         return None
 
+    
+def calculate_lane_confidence(
+    left_points,
+    right_points,
+    left_fit,
+    right_fit,
+    width,
+    height
+):
+    """
+    Calculate an experimental lane detection confidence score.
+
+    Components:
+    - Detection quantity: 30%
+    - Polynomial fit quality: 40%
+    - Lane geometry: 30%
+    """
+
+    # No valid lane fits means no confidence.
+    if left_fit is None or right_fit is None:
+        return 0.0, "LOW"
+
+    # 1. Detection quantity score
+    minimum_points = 30
+
+    left_count_score = min(len(left_points) / minimum_points, 1.0)
+    right_count_score = min(len(right_points) / minimum_points, 1.0)
+
+    detection_score = (
+        (left_count_score + right_count_score) / 2
+    ) * 100
+
+    # 2. Polynomial fitting quality score
+    try:
+        left_array = np.array(left_points, dtype=np.float64)
+        right_array = np.array(right_points, dtype=np.float64)
+
+        left_x_predicted = np.polyval(
+            left_fit,
+            left_array[:, 1]
+        )
+
+        right_x_predicted = np.polyval(
+            right_fit,
+            right_array[:, 1]
+        )
+
+        left_rmse = np.sqrt(
+            np.mean((left_array[:, 0] - left_x_predicted) ** 2)
+        )
+
+        right_rmse = np.sqrt(
+            np.mean((right_array[:, 0] - right_x_predicted) ** 2)
+        )
+
+        average_rmse = (left_rmse + right_rmse) / 2
+
+        fit_score = max(
+            0.0,
+            min(100.0, (1 - average_rmse / 30) * 100)
+        )
+
+        # 3. Lane geometry score
+        y_bottom = height - 1
+        y_top = int(height * ROI_TOP_RATIO)
+
+        left_bottom = np.polyval(left_fit, y_bottom)
+        right_bottom = np.polyval(right_fit, y_bottom)
+
+        left_top = np.polyval(left_fit, y_top)
+        right_top = np.polyval(right_fit, y_top)
+
+        bottom_width = right_bottom - left_bottom
+        top_width = right_top - left_top
+
+        valid_geometry = (
+            0.2 * width <= bottom_width <= 0.85 * width
+            and 0.1 * width <= top_width <= 0.75 * width
+        )
+
+        geometry_score = 100.0 if valid_geometry else 0.0
+
+        # Weighted confidence score
+        confidence = (
+            detection_score * 0.30
+            + fit_score * 0.40
+            + geometry_score * 0.30
+        )
+
+        confidence = round(
+            max(0.0, min(100.0, confidence)),
+            2
+        )
+
+        if confidence >= 80:
+            confidence_status = "HIGH"
+        elif confidence >= 50:
+            confidence_status = "MEDIUM"
+        else:
+            confidence_status = "LOW"
+
+        return confidence, confidence_status
+
+    except (ValueError, TypeError, IndexError, np.linalg.LinAlgError):
+        return 0.0, "LOW"
+
+
 
 # ==========================================
 # TEMPORAL SMOOTHING
@@ -666,6 +773,16 @@ def process_frame(frame):
         width
     )
 
+    # Calculate confidence from current-frame detections before temporal smoothing.
+    confidence_score, confidence_status = calculate_lane_confidence(
+        left_points,
+        right_points,
+        left_fit,
+        right_fit,
+        width,
+        height
+    )
+
     # Monitor reliability using current frame detections
     reliability_status, failure_count = monitor_lane_reliability(
     left_fit,
@@ -709,6 +826,23 @@ def process_frame(frame):
         offset,
         lane_center,
         warning
+    )
+
+    # Display experimental lane detection confidence.
+    confidence_color = (
+        (0, 255, 0) if confidence_status == "HIGH"
+        else (0, 255, 255) if confidence_status == "MEDIUM"
+        else (0, 0, 255)
+    )
+
+    cv2.putText(
+        output,
+        f"Lane Confidence: {confidence_score:.1f}% ({confidence_status})",
+        (30, 385),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.7,
+        confidence_color,
+        2
     )
 
     # Display lane detection reliability
